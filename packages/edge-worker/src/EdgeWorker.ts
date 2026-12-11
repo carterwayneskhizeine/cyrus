@@ -16,13 +16,16 @@ import {
 	ClaudeRunner,
 	HttpSessionStore,
 	normalizeMcpHttpTransport,
+	userPluginSkillsEnabled,
 } from "cyrus-claude-runner";
 import { getCyrusAppUrl } from "cyrus-cloudflare-tunnel-client";
 import { CodexRunner } from "cyrus-codex-runner";
 import {
+	applyScopedGitCredentialEnv,
 	ConfigUpdater,
 	ensureGhTokenResolver,
 	ensureGitHubCredentialHelper,
+	gitCredentialMode,
 } from "cyrus-config-updater";
 import type {
 	AgentActivityCreateInput,
@@ -104,7 +107,6 @@ import {
 	GitHubCommentService,
 	type GitHubCommentWebhookEvent,
 	GitHubEventTransport,
-	type GitHubPushPayload,
 	type GitHubWebhookEvent,
 	isCommentOnPullRequest,
 	isIssueCommentPayload,
@@ -175,6 +177,7 @@ import { DefaultSkillsDeployer } from "./DefaultSkillsDeployer.js";
 import { DeviceHeartbeat } from "./DeviceHeartbeat.js";
 import { EgressProxy } from "./EgressProxy.js";
 import { GitHubCiRouter } from "./GitHubCiRouter.js";
+import { GitHubFollowThroughRouter } from "./GitHubFollowThroughRouter.js";
 import { GitService } from "./GitService.js";
 import { GlobalSessionRegistry } from "./GlobalSessionRegistry.js";
 import { McpConfigService } from "./McpConfigService.js";
@@ -688,10 +691,19 @@ export class EdgeWorker extends EventEmitter {
 		// sure the git credential helper and the per-invocation gh token
 		// resolver are wired up (idempotent). Covers the case where the
 		// process restarted after the helper config was wiped.
+		// Scoped hosts (macOS app): Cyrus-launched Git always goes through the
+		// managed helper, even before tokens arrive, so a personal GitHub
+		// identity is only ever used via the explicit `personal` mode.
+		if (gitCredentialMode() === "scoped") {
+			applyScopedGitCredentialEnv(this.cyrusHome);
+		}
 		if (existsSync(this.githubTokenStore.filePath)) {
 			try {
 				ensureGitHubCredentialHelper(this.cyrusHome);
-				ensureGhTokenResolver(this.cyrusHome);
+				// Scoped/personal hosts (macOS app) have no Node-based gh resolver.
+				if (gitCredentialMode() === "global") {
+					ensureGhTokenResolver(this.cyrusHome);
+				}
 				this.logger.info(
 					"✅ GitHub auth scripts configured from existing token store",
 				);
@@ -973,23 +985,29 @@ export class EdgeWorker extends EventEmitter {
 		session: CyrusAgentSession,
 		repository: RepositoryConfig,
 		prompt: string,
+		/** Names the follow-up in errors: CI failures or merge conflicts. */
+		label = "CI",
 	): Promise<() => Promise<void>> {
 		if (this.agentSessionManager.getSession(session.id) !== session) {
-			throw new Error("CI continuation unavailable for this session origin");
+			throw new Error(
+				`${label} continuation unavailable for this session origin`,
+			);
 		}
 		if (session.status === "error")
 			throw new Error(
-				"CI cannot resume an errored or stopped session automatically",
+				`${label} cannot resume an errored or stopped session automatically`,
 			);
 		const runner = session.agentRunner;
 		if (runner?.isRunning()) {
 			if (!runner.supportsStreamingInput || !runner.addStreamMessage) {
 				throw new Error(
-					"CI session is busy; redeliver after its turn completes",
+					`${label} session is busy; redeliver after its turn completes`,
 				);
 			}
 			return async () => {
-				runner.addStreamMessage!(prompt);
+				if (session.agentRunner !== runner || !runner.isRunning())
+					throw new Error(`${label} session changed before delivery`);
+				runner.addStreamMessage!(prompt, { isSynthetic: true });
 			};
 		}
 		const resumeId =
@@ -998,9 +1016,9 @@ export class EdgeWorker extends EventEmitter {
 			session.codexSessionId ??
 			session.cursorSessionId ??
 			session.opencodeSessionId;
-		if (!resumeId) throw new Error("CI session has no resumable runner");
+		if (!resumeId) throw new Error(`${label} session has no resumable runner`);
 		if (!existsSync(session.workspace.path))
-			throw new Error("CI workspace no longer exists");
+			throw new Error(`${label} workspace no longer exists`);
 		if (
 			session.issueContext?.trackerId !== "github" &&
 			!session.id.startsWith("github-")
@@ -1009,7 +1027,7 @@ export class EdgeWorker extends EventEmitter {
 			return async () => {
 				// A user may have resumed the session during GitHub validation.
 				if (session.agentRunner?.isRunning())
-					throw new Error("CI session became busy");
+					throw new Error(`${label} session became busy`);
 				await this.resumeAgentSession(
 					session,
 					repository,
@@ -1021,6 +1039,9 @@ export class EdgeWorker extends EventEmitter {
 					[],
 					workspaceId,
 					50,
+					undefined,
+					undefined,
+					true,
 				);
 			};
 		}
@@ -1045,7 +1066,7 @@ export class EdgeWorker extends EventEmitter {
 		);
 		return async () => {
 			if (session.agentRunner?.isRunning())
-				throw new Error("CI session became busy");
+				throw new Error(`${label} session became busy`);
 			const resumed = this.createRunnerForType(runnerType, config);
 			this.agentSessionManager.addAgentRunner(session.id, resumed);
 			await this.savePersistedState();
@@ -1087,9 +1108,37 @@ export class EdgeWorker extends EventEmitter {
 					`CI dispatch failed for session ${sessionId}; inspect ci-dispatch journal before redelivery`,
 				),
 		});
+		const followThroughRouter = new GitHubFollowThroughRouter({
+			conflictsEnabled: () => this.config.mergeConflictTrigger === true,
+			freshness: () =>
+				this.config.prBranchFreshness === "merge" ||
+				this.config.prBranchFreshness === "rebase"
+					? this.config.prBranchFreshness
+					: "off",
+			home: this.cyrusHome,
+			repositories: () => [...this.repositories.values()],
+			sessions: () => this.getAllKnownSessions(),
+			token: (repository, installationToken) =>
+				this.resolveGitHubToken(
+					{ installationToken } as GitHubWebhookEvent,
+					repository,
+				),
+			prepare: (session, repository, prompt) =>
+				this.prepareCiPrompt(session, repository, prompt, "PR follow-through"),
+			onDispatchError: (sessionId) =>
+				this.logger.error(
+					`PR follow-through dispatch failed for session ${sessionId}; inspect merge-conflict-dispatch journal before redelivery`,
+				),
+			onCheckError: (error) =>
+				this.logger.warn(
+					`PR follow-through check failed: ${error instanceof Error ? error.message : String(error)}`,
+				),
+		});
 		this.gitHubEventTransport = new GitHubEventTransport({
 			handleCiFailure: (failure, context) =>
 				ciRouter.handle(failure, context.installationToken),
+			handleFollowThrough: (event, context) =>
+				followThroughRouter.receive(event, context),
 			fastifyServer: this.sharedApplicationServer.getFastifyInstance(),
 			verificationMode,
 			secret,
@@ -1101,18 +1150,9 @@ export class EdgeWorker extends EventEmitter {
 
 		// Listen for legacy GitHub webhook events (deprecated, kept for backward compatibility)
 		this.gitHubEventTransport.on("event", (event: GitHubWebhookEvent) => {
-			// Route push events to the base branch notification handler
-			if (event.eventType === "push") {
-				this.handleGitHubPushWebhook(event.payload as GitHubPushPayload).catch(
-					(error) => {
-						this.logger.error(
-							"Failed to handle GitHub push webhook",
-							error instanceof Error ? error : new Error(String(error)),
-						);
-					},
-				);
-				return;
-			}
+			// Pushes have no generic handling: PR follow-through decides every
+			// prompt about a moved base, and sends none when it is off.
+			if (event.eventType === "push") return;
 			this.handleGitHubWebhook(event as GitHubCommentWebhookEvent).catch(
 				(error) => {
 					this.logger.error(
@@ -2153,107 +2193,6 @@ export class EdgeWorker extends EventEmitter {
 			});
 		} else {
 			this.activeGitHubPrSessions.delete(sessionKey);
-		}
-	}
-
-	/**
-	 * Handle GitHub push webhook events.
-	 * When a base branch receives new commits, find active sessions tracking that
-	 * branch and stream a rebase notification to the running agent.
-	 */
-	private async handleGitHubPushWebhook(
-		payload: GitHubPushPayload,
-	): Promise<void> {
-		// Only handle branch pushes (refs/heads/*), not tags
-		if (!payload.ref.startsWith("refs/heads/")) {
-			return;
-		}
-
-		// Ignore branch deletions
-		if (payload.deleted) {
-			return;
-		}
-
-		const branchName = payload.ref.replace("refs/heads/", "");
-		const repoFullName = payload.repository.full_name;
-
-		// Find the matching repository config
-		const repository = this.findRepositoryByGitHubUrl(repoFullName);
-		if (!repository) {
-			this.logger.debug(
-				`No repository configured for GitHub push from ${repoFullName}`,
-			);
-			return;
-		}
-
-		// Find active sessions tracking this branch as their base branch
-		const sessions = this.agentSessionManager.getSessionsByBaseBranch(
-			branchName,
-			repository.id,
-		);
-
-		if (sessions.length === 0) {
-			this.logger.debug(
-				`No active sessions tracking base branch ${branchName} for ${repository.name}`,
-			);
-			return;
-		}
-
-		// Build a notification prompt with commit summary
-		const commitCount = payload.commits.length;
-		const commitSummary = payload.commits
-			.slice(0, 5)
-			.map((c) => `- ${c.message.split("\n")[0]}`)
-			.join("\n");
-		const moreCommits =
-			commitCount > 5 ? `\n- ... and ${commitCount - 5} more` : "";
-
-		const notification = `<base_branch_update>
-<branch>${branchName}</branch>
-<repository>${repoFullName}</repository>
-<commit_count>${commitCount}</commit_count>
-<compare_url>${payload.compare}</compare_url>
-<commits>
-${commitSummary}${moreCommits}
-</commits>
-<guidance>
-Your base branch \`${branchName}\` has received ${commitCount} new commit(s). Consider rebasing your working branch onto the updated base to avoid merge conflicts. You can do this with: \`git fetch origin && git rebase origin/${branchName}\`
-</guidance>
-</base_branch_update>`;
-
-		this.logger.info(
-			`Base branch ${branchName} updated (${commitCount} commits) — notifying ${sessions.length} active session(s)`,
-		);
-
-		// Stream notification to the first running session that supports streaming
-		const sortedSessions = [...sessions].sort(
-			(a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0),
-		);
-
-		for (const session of sortedSessions) {
-			const existingRunner = session.agentRunner;
-			const isRunning = existingRunner?.isRunning() || false;
-
-			if (
-				isRunning &&
-				existingRunner?.supportsStreamingInput &&
-				existingRunner.addStreamMessage
-			) {
-				// Best-effort notification; a steer-only backend may reject it if no
-				// turn is active. Don't let that throw out of the update handler.
-				try {
-					existingRunner.addStreamMessage(notification);
-					this.logger.debug(
-						`[base-branch-update] Streamed notification to session ${session.id} for branch ${branchName}`,
-					);
-					break;
-				} catch (error) {
-					this.logger.debug(
-						`[base-branch-update] Stream rejected for session ${session.id}; skipping`,
-						{ error: error instanceof Error ? error.message : String(error) },
-					);
-				}
-			}
 		}
 	}
 
@@ -3513,6 +3452,9 @@ ${taskSection}`;
 				childWorkspaceDirs, // Add child workspace directories to parent's allowed directories
 				"parent resume from child",
 				parentWorkspaceId,
+				undefined,
+				undefined,
+				true,
 			);
 			log.info(
 				`Successfully handled child result for parent session ${parentSessionId}`,
@@ -4328,7 +4270,9 @@ ${taskSection}`;
 			) {
 				// Best-effort; a steer-only backend may reject when no turn is active.
 				try {
-					existingRunner.addStreamMessage(fullPrompt);
+					existingRunner.addStreamMessage(fullPrompt, {
+						isSynthetic: true,
+					});
 					delivered = true;
 					this.logger.debug(
 						`[issue-update] Streamed update to session ${sessionId} (key=${webhookKey}, changed=[${changedFields.join(", ")}])`,
@@ -6837,6 +6781,9 @@ ${taskSection}`;
 			[],
 			"give feedback to child",
 			childWorkspaceId,
+			undefined,
+			undefined,
+			true,
 		)
 			.then(() => {
 				console.log(
@@ -7334,6 +7281,20 @@ ${input.userComment}
 			requireLinearWorkspaceId,
 		});
 
+		if (
+			result.runnerType === "claude" &&
+			sessionPlatform === "linear" &&
+			linearWorkspaceId
+		) {
+			result.config.onUserPluginSkillsWarning = (warning) => {
+				void this.activityPoster.postThoughtActivity(
+					sessionId,
+					linearWorkspaceId,
+					warning,
+				);
+			};
+		}
+
 		// Attach pre-warmed session if available (only for Claude runner).
 		// Skipped entirely when warm sessions are not enabled.
 		if (result.runnerType === "claude" && this.isWarmSessionsEnabled()) {
@@ -7535,6 +7496,8 @@ ${input.userComment}
 	 * `CYRUS_ENABLE_WARM_SESSIONS=1` (or `=true`).
 	 */
 	private isWarmSessionsEnabled(): boolean {
+		// Pre-warmed SDK sessions cannot accept a new skill allowlist.
+		if (userPluginSkillsEnabled()) return false;
 		const raw = process.env.CYRUS_ENABLE_WARM_SESSIONS;
 		if (!raw) return false;
 		const v = raw.toLowerCase().trim();
@@ -7673,6 +7636,11 @@ ${input.userComment}
 							settingSources: ["user", "project", "local"],
 							permissionMode: "default",
 							strictMcpConfig: this.config.strictMcpConfig ?? true,
+							// Same override ClaudeRunner honours, for packaged (compiled) hosts.
+							...(process.env.CYRUS_CLAUDE_CODE_EXECUTABLE?.trim() && {
+								pathToClaudeCodeExecutable:
+									process.env.CYRUS_CLAUDE_CODE_EXECUTABLE.trim(),
+							}),
 							// CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is intentionally not set here;
 							// see CYPACK-1108 and ClaudeRunner.start() for context.
 							env: buildBaseSessionEnv(),
@@ -7897,6 +7865,7 @@ ${input.userComment}
 		linearWorkspaceId: string,
 		commentAuthor?: string,
 		commentTimestamp?: string,
+		isSynthetic: boolean = false,
 	): Promise<boolean> {
 		const log = this.logger.withContext({ sessionId });
 		const existingRunner = session.agentRunner;
@@ -7923,7 +7892,9 @@ ${input.userComment}
 			// through to the resume path so the comment is never dropped. Claude's
 			// streaming input never throws here, so this is a no-op for Claude.
 			try {
-				existingRunner.addStreamMessage(fullPrompt);
+				existingRunner.addStreamMessage(fullPrompt, {
+					isSynthetic,
+				});
 				return true; // Message added to stream
 			} catch (error) {
 				log.warn(
@@ -7949,6 +7920,7 @@ ${input.userComment}
 			undefined, // maxTurns
 			commentAuthor,
 			commentTimestamp,
+			isSynthetic,
 		);
 
 		return false; // Session was resumed
@@ -7995,6 +7967,7 @@ ${input.userComment}
 		maxTurns?: number,
 		commentAuthor?: string,
 		commentTimestamp?: string,
+		isSynthetic: boolean = false,
 	): Promise<void> {
 		const log = this.logger.withContext({ sessionId });
 		// Check for existing runner
@@ -8014,7 +7987,9 @@ ${input.userComment}
 			// the message if the turn just ended. Fall through to a fresh resume
 			// turn rather than dropping the comment. No-op for Claude.
 			try {
-				existingRunner.addStreamMessage(fullPrompt);
+				existingRunner.addStreamMessage(fullPrompt, {
+					isSynthetic,
+				});
 				return;
 			} catch (error) {
 				log.warn(

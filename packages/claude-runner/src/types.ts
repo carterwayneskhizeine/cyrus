@@ -18,6 +18,7 @@ import type {
 	WarmQuery,
 } from "@anthropic-ai/claude-agent-sdk";
 import type { ILogger, OnAskUserQuestion, ToolApprovalMode } from "cyrus-core";
+import type { McpServersDelivery } from "./mcp-delivery.js";
 
 export type { OnAskUserQuestion } from "cyrus-core";
 
@@ -96,6 +97,15 @@ export interface ClaudeRunnerConfig {
 	additionalEnv?: Record<string, string>;
 	pathToClaudeCodeExecutable?: string; // Explicit path to Claude Code CLI executable (auto-resolved if not set)
 	/**
+	 * How external (stdio/SSE/HTTP) MCP servers reach Claude Code. When unset,
+	 * Cyrus picks a bounded policy: `initialize` for the bundled runtime or a
+	 * custom executable >= 2.1.326, `argv` for older/unknown custom executables
+	 * and `spawnClaudeCodeProcess` overrides. Explicit `initialize` with a
+	 * known-older custom executable is rejected at session start.
+	 * See `resolveMcpServersDelivery` in `mcp-delivery.ts`.
+	 */
+	mcpServersDelivery?: McpServersDelivery;
+	/**
 	 * Override how the Claude Code process is spawned. Forwarded to the SDK's
 	 * `query()` option of the same name. Lets the CLI run somewhere other than a
 	 * local child process — a container, a pod, a remote host — as long as the
@@ -113,6 +123,8 @@ export interface ClaudeRunnerConfig {
 	onAskUserQuestion?: OnAskUserQuestion;
 	onMessage?: (message: SDKMessage) => void | Promise<void>;
 	onError?: (error: Error) => void | Promise<void>;
+	/** Reports a non-fatal warning while discovering enabled Claude plugin skills. */
+	onUserPluginSkillsWarning?: (message: string) => void;
 	onComplete?: (messages: SDKMessage[]) => void | Promise<void>;
 	/**
 	 * Pre-warmed session from startup() — when set, the first streaming query uses

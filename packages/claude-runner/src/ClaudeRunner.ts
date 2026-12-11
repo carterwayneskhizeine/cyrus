@@ -32,12 +32,14 @@ import {
 import dotenv from "dotenv";
 import { ClaudeMessageFormatter, type IMessageFormatter } from "./formatter.js";
 import { buildHomeDirectoryDisallowedTools } from "./home-directory-restrictions.js";
+import { resolveMcpServersDelivery } from "./mcp-delivery.js";
 import {
 	checkLinuxSandboxRequirements,
 	logSandboxRequirementFailures,
 } from "./sandbox-requirements.js";
 import {
 	buildBaseSessionEnv,
+	CYRUS_SESSION_ENV,
 	normalizeMcpHttpTransport,
 } from "./session-env.js";
 import type {
@@ -45,6 +47,10 @@ import type {
 	ClaudeRunnerEvents,
 	ClaudeSessionInfo,
 } from "./types.js";
+import {
+	discoverUserPluginSkills,
+	userPluginSkillsEnabled,
+} from "./user-plugin-skills.js";
 
 // AbortError is no longer exported in v1.0.95, so we define it locally
 export class AbortError extends Error {
@@ -196,6 +202,9 @@ function buildSanitizedQueryOptions(
 		typeof o.pathToClaudeCodeExecutable === "string";
 	out.hasSpawnClaudeCodeProcess =
 		typeof o.spawnClaudeCodeProcess === "function";
+	if (typeof o.mcpServersDelivery === "string") {
+		out.mcpServersDelivery = o.mcpServersDelivery;
+	}
 
 	return out;
 }
@@ -454,11 +463,11 @@ export class ClaudeRunner extends EventEmitter implements IAgentRunner {
 	/**
 	 * Add a message to the streaming prompt (only works when in streaming mode)
 	 */
-	addStreamMessage(content: string): void {
+	addStreamMessage(content: string, options?: { isSynthetic?: boolean }): void {
 		if (!this.streamingPrompt) {
 			throw new Error("Cannot add stream message when not in streaming mode");
 		}
-		this.streamingPrompt.addMessage(content);
+		this.streamingPrompt.addMessage(content, options);
 	}
 
 	/**
@@ -662,7 +671,34 @@ export class ClaudeRunner extends EventEmitter implements IAgentRunner {
 				);
 			}
 
-			const pathToClaudeCodeExecutable = this.config.pathToClaudeCodeExecutable;
+			// CYRUS_CLAUDE_CODE_EXECUTABLE lets a packaged host (e.g. a
+			// `bun build --compile` binary inside the macOS app) point at a
+			// Claude Code binary it ships or installs. Without it, the SDK
+			// resolves its platform package relative to its own module URL,
+			// which does not exist inside a compiled binary's virtual filesystem.
+			const pathToClaudeCodeExecutable =
+				this.config.pathToClaudeCodeExecutable ??
+				(process.env.CYRUS_CLAUDE_CODE_EXECUTABLE?.trim() || undefined);
+
+			// SDK 0.3.333 delivers external MCP servers over stdin
+			// ("initialize") by default, which Claude Code < 2.1.326 cannot
+			// read. Resolve a bounded policy so custom executables / spawn
+			// overrides keep working and unsupported explicit choices fail
+			// clearly before the subprocess starts.
+			const mcpDelivery = resolveMcpServersDelivery({
+				configured: this.config.mcpServersDelivery,
+				mcpServers,
+				pathToClaudeCodeExecutable,
+				hasSpawnOverride: !!this.config.spawnClaudeCodeProcess,
+			});
+			if (mcpDelivery.warning) {
+				this.logger.warn(mcpDelivery.warning);
+			}
+			this.logger.event("claude_mcp_delivery", {
+				delivery: mcpDelivery.delivery,
+				runtime: mcpDelivery.runtime,
+				executableVersion: mcpDelivery.executableVersion,
+			});
 
 			// On Linux, setting CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 causes the SDK
 			// to run tool invocations under a bubblewrap-backed sandbox. If the
@@ -675,6 +711,47 @@ export class ClaudeRunner extends EventEmitter implements IAgentRunner {
 			logSandboxRequirementFailures(sandboxRequirements, this.logger);
 
 			const isDebugLogging = this.logger.getLevel() === LogLevel.DEBUG;
+
+			const env: NodeJS.ProcessEnv = {
+				...buildBaseSessionEnv(),
+				// CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is intentionally NOT set while
+				// the Linux bubblewrap sandbox side effects it triggers are being
+				// investigated. The sandbox requirements precheck is still run
+				// above so the diagnostics remain available when we re-enable.
+				// See: CYPACK-1108.
+				...this.repositoryEnv,
+				...this.config.additionalEnv,
+				// These are Cyrus security boundaries, so inherited, repository,
+				// and additional runner env values cannot opt out of them.
+				...CYRUS_SESSION_ENV,
+				// When logging at DEBUG level, enable the SDK's own debug output so
+				// --debug-to-stderr and DEBUG=1 propagate to the Claude subprocess.
+				// Explicitly set or unset to override any leaked value from process.env.
+				DEBUG_CLAUDE_AGENT_SDK: isDebugLogging ? "1" : undefined,
+			};
+
+			let skills = this.config.skills;
+			if (Array.isArray(skills) && userPluginSkillsEnabled()) {
+				try {
+					const installed = await discoverUserPluginSkills({
+						cwd: this.config.workingDirectory,
+						configDir: env.CLAUDE_CONFIG_DIR,
+					});
+					const configuredSkills = new Set(skills);
+					const added = installed.filter((name) => !configuredSkills.has(name));
+					skills = [...configuredSkills, ...added];
+					if (!this.config.resumeSessionId) {
+						this.logger.info(
+							`Added user plugin skills: ${added.map((name) => JSON.stringify(name).slice(1, -1)).join(", ") || "none"}`,
+						);
+					}
+				} catch {
+					const warning =
+						"Could not list enabled Claude Code plugins. Continuing with Cyrus skills. Check that claude is on the Cyrus process PATH.";
+					this.logger.warn(warning);
+					this.config.onUserPluginSkillsWarning?.(warning);
+				}
+			}
 
 			const queryOptions: Parameters<typeof query>[0] = {
 				prompt: promptForQuery,
@@ -704,20 +781,7 @@ export class ClaudeRunner extends EventEmitter implements IAgentRunner {
 					// anything it cannot decide.
 					permissionMode:
 						this.config.permissionMode ?? (autoApproval ? "auto" : "default"),
-					env: {
-						...buildBaseSessionEnv(),
-						// CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is intentionally NOT set while
-						// the Linux bubblewrap sandbox side effects it triggers are being
-						// investigated. The sandbox requirements precheck is still run
-						// above so the diagnostics remain available when we re-enable.
-						// See: CYPACK-1108.
-						...this.repositoryEnv,
-						...this.config.additionalEnv,
-						// When logging at DEBUG level, enable the SDK's own debug output so
-						// --debug-to-stderr and DEBUG=1 propagate to the Claude subprocess.
-						// Explicitly set or unset to override any leaked value from process.env.
-						DEBUG_CLAUDE_AGENT_SDK: isDebugLogging ? "1" : undefined,
-					},
+					env,
 					...(this.config.workingDirectory && {
 						cwd: this.config.workingDirectory,
 					}),
@@ -744,22 +808,34 @@ export class ClaudeRunner extends EventEmitter implements IAgentRunner {
 					...(this.config.sessionStore && {
 						sessionStore: this.config.sessionStore,
 					}),
+					// Deliberately do not set settings.autoCompactWindow or
+					// settings.modelSettings here. Cyrus adopts Claude Code's
+					// per-model auto-compaction policy (near 400K for most current
+					// 1M models as of SDK 0.3.341). Operators who need a 1M window
+					// can retain it through their loaded Claude modelSettings; Cyrus
+					// must not shadow that supported settings-file override.
 					...(this.config.autoMemoryDirectory && {
 						settings: {
 							autoMemoryDirectory: this.config.autoMemoryDirectory,
 						},
 					}),
 					...(Object.keys(mcpServers).length > 0 && { mcpServers }),
+					...(mcpDelivery.delivery && {
+						mcpServersDelivery: mcpDelivery.delivery,
+					}),
 					// Only use MCP servers we explicitly pass via `mcpConfig` /
 					// `mcpServers` by default. Operators may opt out to let Claude
 					// Code also load project/user settings, plugins, and authenticated
 					// claude.ai connectors.
 					strictMcpConfig: this.config.strictMcpConfig ?? true,
 					hooks: this.buildHooksWithPendingWorkRecorder(),
+					// Cyrus-managed plugins are pre-scaffolded local paths, so they are
+					// available on the first headless start without a marketplace fetch.
+					// Claude Code 2.1.341 may defer a plugin fetched during its first
+					// headless start until a later start/reload; do not opt into a hidden
+					// synchronous-install override for third-party user plugins.
 					...(this.config.plugins?.length && { plugins: this.config.plugins }),
-					...(this.config.skills !== undefined && {
-						skills: this.config.skills,
-					}),
+					...(skills !== undefined && { skills }),
 					...(this.config.tools !== undefined && { tools: this.config.tools }),
 					...(this.config.maxTurns && { maxTurns: this.config.maxTurns }),
 					...(this.config.outputFormat && {
@@ -873,7 +949,11 @@ export class ClaudeRunner extends EventEmitter implements IAgentRunner {
 					// pending work, and the result that follows completes the
 					// prompt here. Error results always complete: pending-work
 					// state may be stale when a turn dies mid-flight.
-					if (message.subtype === "success" && this.hasPendingWork()) {
+					if (
+						message.subtype === "success" &&
+						!message.is_error &&
+						this.hasPendingWork()
+					) {
 						this.logger.event("session_held_open_for_pending_work", {
 							sessionCronCount: this.pendingSessionCrons.length,
 							backgroundTaskCount: this.pendingBackgroundTasks.length,
