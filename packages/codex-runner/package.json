@@ -1,6 +1,6 @@
 {
 	"name": "cyrus-codex-runner",
-	"version": "0.2.87-test.8",
+	"version": "0.2.88",
 	"description": "Codex CLI process wrapper for Cyrus",
 	"repository": {
 		"type": "git",
@@ -21,8 +21,8 @@
 		"typecheck": "tsgo --noEmit"
 	},
 	"dependencies": {
-		"@openai/codex": "^0.170.0",
-		"@openai/codex-sdk": "^0.170.0",
+		"@openai/codex": "^0.178.0",
+		"@openai/codex-sdk": "^0.178.0",
 		"cyrus-core": "workspace:*",
 		"cyrus-simple-agent-runner": "workspace:*"
 	},

@@ -1,6 +1,6 @@
 {
 	"name": "cyrus-ai",
-	"version": "0.2.87-test.8",
+	"version": "0.2.88",
 	"description": "AI-powered Linear issue automation using Claude",
 	"main": "dist/src/app.js",
 	"types": "dist/src/app.d.ts",
@@ -62,7 +62,7 @@
 		"@types/node": "^20.0.0",
 		"@typescript/native-preview": "7.0.0-dev.20260707.2",
 		"@vitest/ui": "^4.1.12",
-		"vite": "^8.3.4",
+		"vite": "^8.3.7",
 		"vitest": "^4.1.12"
 	}
 }

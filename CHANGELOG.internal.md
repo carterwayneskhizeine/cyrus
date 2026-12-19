@@ -4,8 +4,27 @@ This changelog documents internal development changes, refactors, tooling update
 
 ## [Unreleased]
 
+### Fixed
+
+- Updated the CLI's Vite test dependency to 8.3.7 to address Dependabot alert #214. Removed the PostCSS override because Vite now requires a version above that floor. ([SEC2-20](https://linear.app/cyrusai/issue/SEC2-20/cyrusagentscyrus-security-patch-for-alert-214), [#1667](https://github.com/cyrusagents/cyrus/pull/1667))
+
+## [0.2.88] - 2026-12-15
+
+- Release 0.2.88 ([#1664](https://github.com/cyrusagents/cyrus/pull/1664)); no internal-only changes since 0.2.87.
+- Widened the `pnpm-workspace.yaml` `semver` floor from `>=7.0.0 <7.5.2: '>=7.5.2'` to `>=7.0.0 <7.8.6: '>=7.8.6'`, superseding and removing the narrower entry per the dependency security policy's override-cleanup rule. The vulnerable version is pulled in transitively via `fastify@5.12.7` (a direct dependency with no release that resolves to a patched `semver`), so a root override remains the correct fix rather than a direct-dep bump. Verified the new lockfile resolution (`semver@7.8.6`) against npm registry `dist.integrity` and confirmed `pnpm audit --prod` reports zero advisories. ([#1665](https://github.com/cyrusagents/cyrus/pull/1665))
+
+## [0.2.87] - 2026-12-13
+
 ### Added
 
+- Repository clone protocol v1 in `cyrus-config-updater`. `POST /api/update/repository` accepts `clone_mode: "ensure" | "status"`. The new `POST /api/update/repository/status` is a read-only probe and acts as the capability signal (legacy runtimes return 404). Responses use the actions `pending|missing|verified|cloned`; every error carries a `category`, mapped to HTTP 400/409/422/500.
+  - `RepositoryCloneManager` gives each job its own 0700 staging directory and publishes with one atomic `rename`. A job deletes only the directory it created, nothing is swept by prefix, and quarantined residue is never deleted.
+  - Symlinks are never followed: a symlinked destination, `.git`, staging root or worktree directory is refused.
+  - A per-name generation counter lets a delete that runs during an ensure's inspection cancel it.
+  - The empty-repository marker counts only for a truly empty shape. A non-empty checkout needs a HEAD commit and tree, and an index git can read.
+  - Logs record only a category and a random job id; ConfigUpdater 500 responses no longer echo exception messages.
+  - `repository_name` and `linear_team_key` must be a single path segment (`.github` is allowed). Clones run through `spawn` instead of a shell.
+  - Real local-git tests cover these paths.
 - Runtime support for the Cyrus for Mac app (built in a separate, private repository). The changes are inert unless a host opts in:
   - **Compiled-binary support:** a build-time version define (`CYRUS_BUILD_VERSION`), an override for runtime assets (`CYRUS_RUNTIME_ASSETS_DIR`), and a path for the Claude Code executable (`CYRUS_CLAUDE_CODE_EXECUTABLE`), used by the runner and by session warm-up.
   - **One runtime per home:** a kernel-held lock on the home (`flock` via `O_EXLOCK` on `<home>/runtime.lock` on macOS/BSD; an abstract Unix socket named after the home on Linux), released by the OS when the process exits, so there's no stale lock to take over. `<home>/runtime.json` is only the readiness record, written atomically by the lock holder.
